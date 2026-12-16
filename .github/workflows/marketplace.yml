@@ -1,0 +1,63 @@
+name: Marketplace checks
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  marketplace:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: services
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Get the tested modules
+        run: node services/checkout.mjs
+      - name: Create isolated demo configuration
+        working-directory: services
+        run: node configure.mjs --demo
+      - name: Build and start the marketplace
+        working-directory: services
+        run: docker compose up --build -d --wait
+      - name: Check gateway and security
+        run: |
+          npm ci --prefix security
+          npm run build --prefix security
+          node --env-file=services/.env security/dist/test.js
+          npm ci --prefix gateway
+          npm run build --prefix gateway
+          npm test --prefix gateway
+      - name: Exercise the APIs
+        working-directory: services
+        env:
+          TEST_AI: "true"
+        run: |
+          curl --retry 15 --retry-delay 3 --retry-all-errors -fsS http://127.0.0.1:4000/api/categories
+          docker compose exec -T ai python -m unittest
+          node --env-file=.env --test test/marketplace.test.mjs
+      - name: Exercise storefront, admin and vendor screens
+        working-directory: storefront
+        env:
+          DEMO_DATA: "true"
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          npx playwright test
+      - name: Typecheck vendor mobile app
+        working-directory: vendor-portal/mobile
+        run: |
+          npm ci
+          npx tsc --noEmit
+      - name: Stop test containers
+        if: always()
+        working-directory: services
+        run: docker compose down
