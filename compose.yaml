@@ -1,0 +1,121 @@
+name: nexamart-stack
+x-common: &common
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?}
+  JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:?}
+x-core: &core
+  image: nexamart-local-core
+  restart: on-failure
+  depends_on:
+    db: { condition: service_healthy }
+    mongo: { condition: service_started }
+    redis: { condition: service_started }
+x-env: &env
+  <<: *common
+  DATABASE_URL: postgresql://marketplace:${DB_PASSWORD}@db:5432/nexamart
+  MONGO_URL: ${CATALOG_MONGO_URL:-mongodb://mongo:27017}
+  REDIS_URL: redis://redis:6379
+services:
+  storefront:
+    build: ../storefront
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [gateway]
+    environment:
+      WEB_ORIGIN: ${WEB_ORIGIN}
+  portal:
+    build: ../vendor-portal/web
+    environment:
+      APP_KEY: ${APP_KEY:?}
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_URL: ${WEB_ORIGIN}
+      API_URL: http://gateway:4000/api
+      SESSION_DRIVER: file
+      CACHE_STORE: file
+      LOG_CHANNEL: stderr
+    volumes: [uploads:/app/storage/app/public]
+  users:
+    <<: *core
+    pull_policy: never
+    build: { context: .., dockerfile: services/Dockerfile, target: core }
+    environment:
+      <<: *env
+      SERVICE: users
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+  products:
+    <<: *core
+    pull_policy: never
+    environment:
+      <<: *env
+      SERVICE: products
+  orders:
+    <<: *core
+    pull_policy: never
+    environment:
+      <<: *env
+      SERVICE: orders
+  gateway:
+    build: { context: .., dockerfile: services/Dockerfile, target: gateway }
+    depends_on: [users, products, orders]
+    ports: ["127.0.0.1:4000:4000"]
+    environment:
+      <<: *common
+      WEB_ORIGIN: ${WEB_ORIGIN},http://localhost:4000
+      USER_URL: http://users:4101
+      PRODUCT_URL: http://products:4102
+      ORDER_URL: http://orders:4103
+      AI_URL: http://ai:8000
+      PORTAL_URL: http://portal:8081
+  ai:
+    build: ../ai-engine
+    depends_on:
+      db: { condition: service_healthy }
+      mongo: { condition: service_started }
+    environment:
+      MONGO_URL: ${CATALOG_MONGO_URL:-mongodb://mongo:27017}
+      ATLAS_SEARCH_INDEX: ${ATLAS_SEARCH_INDEX:-}
+      OPENAI_EMBEDDING_MODEL: ${OPENAI_EMBEDDING_MODEL:-}
+      DATABASE_URL: postgresql://marketplace:${DB_PASSWORD}@db:5432/nexamart
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
+  notifications:
+    build: ./notifications
+    depends_on: [redis]
+    environment:
+      INTERNAL_KEY: ${INTERNAL_KEY:?}
+      SPRING_DATA_REDIS_HOST: redis
+      SPRING_MAIL_HOST: ${SMTP_HOST:-localhost}
+      SPRING_MAIL_PORT: ${SMTP_PORT:-587}
+      SPRING_MAIL_USERNAME: ${SMTP_USER:-}
+      SPRING_MAIL_PASSWORD: ${SMTP_PASSWORD:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+      TWILIO_ACCOUNT_SID: ${TWILIO_ACCOUNT_SID:-}
+      TWILIO_AUTH_TOKEN: ${TWILIO_AUTH_TOKEN:-}
+      TWILIO_FROM: ${TWILIO_FROM:-}
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: nexamart
+      POSTGRES_PASSWORD: ${DB_ADMIN_PASSWORD:?}
+      APP_PASSWORD: ${DB_PASSWORD:?}
+      DEMO_DATA: ${DEMO_DATA:-false}
+    volumes:
+      - db:/var/lib/postgresql/data
+      - ../postgres:/schema:ro
+      - ./init.sh:/docker-entrypoint-initdb.d/01-market.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h localhost -U postgres -d nexamart"]
+      interval: 3s
+      retries: 50
+  mongo:
+    image: mongo:7
+    volumes: [mongo:/data/db]
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes: [redis:/data]
+volumes:
+  uploads:
+  db:
+  mongo:
+  redis:

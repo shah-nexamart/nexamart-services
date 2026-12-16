@@ -1,0 +1,11 @@
+**
+!security/src/**
+!security/package*.json
+!security/tsconfig.json
+!gateway/src/**
+!gateway/package*.json
+!gateway/tsconfig.json
+!services/src/**
+!services/prisma/**
+!services/package*.json
+!services/tsconfig.json

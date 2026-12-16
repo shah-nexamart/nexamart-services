@@ -1,0 +1,339 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  Patch,
+  Post,
+  Put,
+  Query,
+  ForbiddenException,
+} from "@nestjs/common";
+import { Prisma } from "@prisma/client";
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import {
+  Actor,
+  cart,
+  Current,
+  db,
+  docs,
+  money,
+  Roles,
+  scope,
+  text,
+  uuid,
+  vendor,
+  requireChange,
+} from "./shared";
+
+const visible = {
+  status: "active",
+  deleted_at: null,
+  vendors: {
+    status: "approved",
+    deleted_at: null,
+    users: { is_active: true, role: "vendor" },
+  },
+};
+const include = {
+  product_images: { orderBy: { display_order: "asc" as const } },
+  vendors: { select: { store_name: true, store_slug: true } },
+  categories: { select: { name: true, slug: true } },
+};
+const listing = z
+  .object({
+    name: text(180),
+    description: text(4000),
+    sku: text(50),
+    price: money.positive(),
+    stock_quantity: z.number().int().min(0).max(1000000),
+    category_id: uuid,
+    attributes: z.record(text(40), text(200)).optional(),
+    image_url: z
+      .string()
+      .max(500)
+      .regex(/^(https:\/\/[^\s]+|\/storage\/[\w./-]+)$/)
+      .optional(),
+  })
+  .strict();
+const collection = docs.collection("catalog");
+const activity = docs.collection("activity");
+const carts = docs.collection("carts");
+
+async function syncCatalog() {
+  const rows = await db.products.findMany({ where: visible, include });
+  if (rows.length)
+    await collection.bulkWrite(
+      rows.map((p) => ({
+        updateOne: {
+          filter: { product_id: p.id },
+          update: {
+            $set: {
+              product_id: p.id,
+              name: p.name,
+              description: p.description,
+              category: p.categories?.name,
+              attributes: p.attributes,
+              slug: p.slug,
+              vendor_id: p.vendor_id,
+            },
+          },
+          upsert: true,
+        },
+      })),
+    );
+  await collection.deleteMany({ product_id: { $nin: rows.map((p) => p.id) } });
+}
+let syncing = false;
+async function refresh() {
+  if (syncing) return;
+  syncing = true;
+  try {
+    await syncCatalog();
+  } catch {
+    console.error("Catalog sync failed. Retrying on next cycle.");
+  } finally {
+    syncing = false;
+  }
+}
+export async function prepareCatalog() {
+  await activity.createIndex({ at: 1 }, { expireAfterSeconds: 2592000 });
+  await carts.createIndex({ user_id: 1 }, { unique: true });
+  await collection.createIndex({ product_id: 1 }, { unique: true });
+  await refresh();
+  setInterval(refresh, 60000).unref();
+}
+@Controller()
+export class Catalog {
+  @Roles()
+  @Get("categories")
+  categories() {
+    return db.categories.findMany({
+      where: { deleted_at: null },
+      orderBy: { name: "asc" },
+    });
+  }
+  @Roles()
+  @Get("products")
+  async browse(@Query() params: unknown) {
+    const { page, category, q, sort, ids } = z
+      .object({
+        page: z.coerce.number().int().min(1).max(100000).default(1),
+        category: text(100).optional(),
+        q: text(120).optional(),
+        sort: z.enum(["price", "recent", "highest"]).default("recent"),
+        ids: z
+          .string()
+          .transform((s) => s.split(","))
+          .pipe(z.array(uuid).max(50))
+          .optional(),
+      })
+      .strict()
+      .parse(params);
+    const where: Prisma.productsWhereInput = {
+      ...visible,
+      id: ids ? { in: ids } : undefined,
+      categories: category
+        ? { OR: [{ slug: category }, { categories: { slug: category } }] }
+        : undefined,
+      OR: q
+        ? [
+            { name: { contains: q, mode: "insensitive" } },
+            { description: { contains: q, mode: "insensitive" } },
+          ]
+        : undefined,
+    };
+    const take = ids ? ids.length : 24;
+    const [items, total] = await db.$transaction([
+      db.products.findMany({
+        where,
+        include,
+        take,
+        skip: (page - 1) * take,
+        orderBy: [
+          sort === "recent"
+            ? { created_at: "desc" }
+            : { price: sort === "price" ? "asc" : "desc" },
+          { slug: "asc" },
+        ],
+      }),
+      db.products.count({ where }),
+    ]);
+    if (ids && sort === "recent") items.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+    return { items, total, page };
+  }
+  @Roles()
+  @Get("products/:slug")
+  async detail(@Param("slug") slug: string) {
+    const row = await db.products.findFirstOrThrow({
+      where: { ...visible, slug: text(255).parse(slug) },
+      include: {
+        ...include,
+        reviews: {
+          where: { deleted_at: null },
+          select: { rating: true, comment: true, verified_purchase: true },
+          take: 100,
+          orderBy: { created_at: "desc" },
+        },
+      },
+    });
+    void activity
+      .insertOne({
+        action: "view",
+        vendor_id: row.vendor_id,
+        product_id: row.id,
+        at: new Date(),
+      })
+      .catch(() => {});
+    return row;
+  }
+  @Roles("vendor", "admin")
+  @Get("catalog")
+  manage(@Current() user: Actor) {
+    return db.$transaction(async (tx) => {
+      await scope(tx, user);
+      return tx.products.findMany({
+        where: {
+          deleted_at: null,
+          vendor_id: user.role === "vendor" ? vendor(user) : undefined,
+        },
+        include,
+        orderBy: { updated_at: "desc" },
+      });
+    });
+  }
+  @Roles("vendor")
+  @Post("catalog")
+  async create(@Current() user: Actor, @Body() body: unknown) {
+    const { image_url, ...data } = listing.parse(body);
+    const result = await db.$transaction(async (tx) => {
+      await scope(tx, user);
+      return tx.products.create({
+        data: {
+          ...data,
+          vendor_id: vendor(user),
+          slug: randomUUID(),
+          product_images: image_url ? { create: { image_url } } : undefined,
+        },
+      });
+    });
+    return result;
+  }
+  @Roles("vendor", "admin")
+  @Patch("catalog/:id")
+  async edit(
+    @Current() user: Actor,
+    @Param("id") id: string,
+    @Body() body: unknown,
+  ) {
+    uuid.parse(id);
+    await db.$transaction(async (tx) => {
+      await scope(tx, user);
+      if (user.role === "admin") {
+        const data = z
+          .object({ status: z.enum(["active", "inactive"]) })
+          .strict()
+          .parse(body);
+        requireChange(
+          await tx.products.updateMany({
+            where: { id, deleted_at: null },
+            data,
+          }),
+        );
+      } else {
+        const { image_url, ...data } = listing.partial().parse(body);
+        requireChange(
+          await tx.products.updateMany({
+            where: { id, vendor_id: vendor(user), deleted_at: null },
+            data: { ...data, status: "draft" },
+          }),
+        );
+        if (image_url) {
+          await tx.product_images.deleteMany({ where: { product_id: id } });
+          await tx.product_images.create({
+            data: { image_url, product_id: id },
+          });
+        }
+      }
+    });
+    void refresh();
+    return { ok: true };
+  }
+  @Roles("vendor")
+  @Delete("catalog/:id")
+  async remove(@Current() user: Actor, @Param("id") id: string) {
+    await db.$transaction(async (tx) => {
+      await scope(tx, user);
+      requireChange(
+        await tx.products.updateMany({
+          where: {
+            id: uuid.parse(id),
+            vendor_id: vendor(user),
+            deleted_at: null,
+          },
+          data: { deleted_at: new Date(), status: "inactive" },
+        }),
+      );
+    });
+    void refresh();
+    return { ok: true };
+  }
+  @Roles("buyer")
+  @Post("reviews")
+  async review(@Current() user: Actor, @Body() body: unknown) {
+    const data = z
+      .object({
+        product_id: uuid,
+        rating: z.number().int().min(1).max(5),
+        comment: text(2000),
+      })
+      .strict()
+      .parse(body);
+    if (
+      !(await db.order_items.count({
+        where: {
+          product_id: data.product_id,
+          orders: { user_id: user.id, status: "delivered" },
+        },
+      }))
+    )
+      throw new ForbiddenException("Delivered purchase required");
+    return db.reviews.upsert({
+      where: {
+        product_id_user_id: { product_id: data.product_id, user_id: user.id },
+      },
+      create: { ...data, user_id: user.id, verified_purchase: true },
+      update: { ...data, deleted_at: null, verified_purchase: true },
+    });
+  }
+  @Roles("buyer")
+  @Get("cart")
+  async load(@Current() user: Actor) {
+    return (await carts.findOne({ user_id: user.id }))?.items ?? [];
+  }
+  @Roles("buyer")
+  @Put("cart")
+  async save(@Current() user: Actor, @Body() body: unknown) {
+    const items = cart.parse(body);
+    await carts.updateOne(
+      { user_id: user.id },
+      { $set: { items } },
+      { upsert: true },
+    );
+    return items;
+  }
+  @Roles("vendor")
+  @Get("catalog/views")
+  views(@Current() user: Actor) {
+    return activity
+      .aggregate([
+        { $match: { vendor_id: vendor(user) } },
+        { $group: { _id: "$product_id", views: { $sum: 1 } } },
+        { $sort: { views: -1 } },
+        { $limit: 10 },
+      ])
+      .toArray();
+  }
+}
