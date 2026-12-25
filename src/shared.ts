@@ -21,7 +21,7 @@ export const mongo = new MongoClient(
 );
 export const docs = mongo.db("nexamart");
 // Existing SQL fixtures use fixed PostgreSQL UUIDs without RFC version bits.
-export const uuid = z.guid();
+export const uuid = z.guid().toLowerCase();
 export const money = z.number().nonnegative().max(999999).multipleOf(0.01);
 export const line = z
   .object({ product_id: uuid, quantity: z.number().int().min(1).max(99) })

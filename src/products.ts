@@ -1,5 +1,6 @@
 import {
   Body,
+  ConflictException,
   Controller,
   Delete,
   Get,
@@ -62,6 +63,21 @@ const collection = docs.collection("catalog");
 const activity = docs.collection("activity");
 const carts = docs.collection("carts");
 
+// A shared lock keeps an administrator from archiving the category while
+// a seller attaches a product or another administrator adds a child.
+async function activeCategory(
+  tx: Prisma.TransactionClient,
+  id: string,
+  root = false,
+) {
+  const rows = await tx.$queryRaw<
+    { parent_id: string | null }[]
+  >`SELECT parent_id FROM catalog.categories
+    WHERE id=${id}::uuid AND deleted_at IS NULL FOR SHARE`;
+  if (!rows.length || (root && rows[0].parent_id))
+    throw new ConflictException("Choose an available category");
+}
+
 async function syncCatalog() {
   const rows = await db.products.findMany({ where: visible, include });
   if (rows.length)
@@ -115,6 +131,56 @@ export class Catalog {
       orderBy: { name: "asc" },
     });
   }
+  @Roles("admin")
+  @Post("categories")
+  createCategory(@Body() body: unknown) {
+    const data = z
+      .object({
+        name: text(100),
+        slug: text(100).regex(/^[a-z0-9]+(?:-[a-z0-9]+)*$/),
+        parent_id: uuid.optional(),
+      })
+      .strict()
+      .parse(body);
+    return db.$transaction(async (tx) => {
+      if (data.parent_id) await activeCategory(tx, data.parent_id, true);
+      return tx.categories.create({ data });
+    });
+  }
+  @Roles("admin")
+  @Patch("categories/:id")
+  rename(@Param("id") id: string, @Body() body: unknown) {
+    const data = z
+      .object({ name: text(100) })
+      .strict()
+      .parse(body);
+    return db.categories.update({
+      where: { id: uuid.parse(id), deleted_at: null },
+      data,
+    });
+  }
+  @Roles("admin")
+  @Delete("categories/:id")
+  archive(@Current() user: Actor, @Param("id") value: string) {
+    const id = uuid.parse(value);
+    return db.$transaction(async (tx) => {
+      await scope(tx, user);
+      await tx.$queryRaw`SELECT id FROM catalog.categories WHERE id=${id}::uuid FOR UPDATE`;
+      if (
+        (await tx.categories.count({
+          where: { parent_id: id, deleted_at: null },
+        })) ||
+        (await tx.products.count({
+          where: { category_id: id, deleted_at: null },
+        }))
+      )
+        throw new ConflictException("Move listings and subcategories first");
+      return tx.categories.update({
+        where: { id, deleted_at: null },
+        data: { deleted_at: new Date() },
+      });
+    });
+  }
   @Roles()
   @Get("products")
   async browse(@Query() params: unknown) {
@@ -161,7 +227,8 @@ export class Catalog {
       }),
       db.products.count({ where }),
     ]);
-    if (ids && sort === "recent") items.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
+    if (ids && sort === "recent")
+      items.sort((a, b) => ids.indexOf(a.id) - ids.indexOf(b.id));
     return { items, total, page };
   }
   @Roles()
@@ -210,6 +277,7 @@ export class Catalog {
     const { image_url, ...data } = listing.parse(body);
     const result = await db.$transaction(async (tx) => {
       await scope(tx, user);
+      await activeCategory(tx, data.category_id);
       return tx.products.create({
         data: {
           ...data,
@@ -244,6 +312,7 @@ export class Catalog {
         );
       } else {
         const { image_url, ...data } = listing.partial().parse(body);
+        if (data.category_id) await activeCategory(tx, data.category_id);
         requireChange(
           await tx.products.updateMany({
             where: { id, vendor_id: vendor(user), deleted_at: null },

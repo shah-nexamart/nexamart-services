@@ -27,6 +27,11 @@ class Delivery {
                   String order) {}
     static final String QUEUE="nexamart:events";
     static final String PROCESSING=QUEUE+":inflight";
+    @GetMapping("/health")
+    String health() {
+        redis.hasKey(QUEUE);
+        return "ok";
+    }
     private final StringRedisTemplate redis;
     private final JavaMailSender mail;
     private final ObjectMapper json;
@@ -53,16 +58,39 @@ class Delivery {
         return "Order " + n.order() + " " + n.type().substring(6);
     }
 
+    static String emailBody(Notice n) {
+        String message = switch(n.type()) {
+            case "welcome" -> "Your account is ready.";
+            case "order.placed" -> "We received your order. You can follow its progress in Orders.";
+            case "order.confirmed" -> "Your order is confirmed and is being prepared.";
+            case "order.shipped" -> "All sellers have dispatched their items.";
+            case "order.delivered" -> "Your order has arrived. You can now review your purchase.";
+            default -> "Check your order history for details.";
+        };
+        return "<h1>"+HtmlUtils.htmlEscape(subject(n))+"</h1><p>"+message+"</p><p>NexaMart</p>";
+    }
+
+    private void preview(String channel, Notice n, String content) {
+        String name = "nexamart:sandbox:"+channel;
+        redis.opsForHash().put(name,n.id().toString(),content);
+        redis.expire(name,Duration.ofHours(1));
+    }
+
     private void send(Notice n) throws Exception {
         String prefix="notice:"+n.id();
+        if (Boolean.parseBoolean(System.getenv("DELIVERY_SANDBOX"))) {
+            preview("mail",n,emailBody(n));
+            if (n.type().startsWith("order.") && n.phone()!=null && n.phone().startsWith("+"))
+                preview("sms",n,subject(n));
+            return;
+        }
         String from=System.getenv("MAIL_FROM");
         if (from!=null && !from.isBlank() && !redis.hasKey(prefix+":email")) {
             var helper=new MimeMessageHelper(mail.createMimeMessage(),"UTF-8");
             helper.setFrom(from);
             helper.setTo(n.email());
             helper.setSubject(subject(n));
-            String message="welcome".equals(n.type()) ? "Your account is ready." : "View the latest details in your order history.";
-            helper.setText("<h1>"+HtmlUtils.htmlEscape(subject(n))+"</h1><p>"+message+"</p><p>NexaMart</p>",true);
+            helper.setText(emailBody(n),true);
             mail.send(helper.getMimeMessage());
             redis.opsForValue().set(prefix+":email","sent",Duration.ofDays(14));
         }

@@ -5,11 +5,13 @@ import {
   Catch,
   ExceptionFilter,
   ArgumentsHost,
+  Controller,
+  Get,
 } from "@nestjs/common";
 import { NestFactory, APP_GUARD } from "@nestjs/core";
 import { Prisma } from "@prisma/client";
 import { ZodError } from "zod";
-import { Permissions, db } from "./shared";
+import { Permissions, Roles, db } from "./shared";
 import { Accounts } from "./users";
 import { Catalog, prepareCatalog } from "./products";
 import { Orders, publishEvents } from "./orders";
@@ -22,12 +24,9 @@ class InputErrors implements ExceptionFilter {
   ) {
     const res = host.switchToHttp().getResponse();
     if (error instanceof ZodError)
-      return res
-        .status(400)
-        .json({
-          message:
-            error.issues[0].path.join(".") + " " + error.issues[0].message,
-        });
+      return res.status(400).json({
+        message: error.issues[0].path.join(".") + " " + error.issues[0].message,
+      });
     if (error.code === "P2025")
       return res.status(404).json({ message: "Record unavailable" });
     if (["P2002", "P2003", "P2034"].includes(error.code))
@@ -38,8 +37,17 @@ class InputErrors implements ExceptionFilter {
 }
 const modules = { users: Accounts, products: Catalog, orders: Orders };
 const service = (process.env.SERVICE || "users") as keyof typeof modules;
+@Controller()
+class Readiness {
+  @Roles()
+  @Get("health")
+  async ping() {
+    await db.$queryRaw`SELECT 1`;
+    return { service, status: "ok" };
+  }
+}
 @Module({
-  controllers: [modules[service]],
+  controllers: [modules[service], Readiness],
   providers: [{ provide: APP_GUARD, useClass: Permissions }],
 })
 class App {}

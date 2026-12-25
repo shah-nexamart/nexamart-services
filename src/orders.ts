@@ -30,6 +30,9 @@ import {
 const checkout = z
   .object({
     request_key: uuid,
+    payment_method: z
+      .enum(["cod", "test_approve", "test_decline"])
+      .default("cod"),
     items: cart.refine((items) => items.length > 0),
     expected_cents: z.number().int().nonnegative().optional(),
     address: z
@@ -53,17 +56,44 @@ export class Orders {
   @Roles("buyer")
   @Post("orders")
   place(@Current() user: Actor, @Body() body: unknown) {
-    const { request_key, items, address, expected_cents } =
+    const { request_key, items, address, expected_cents, payment_method } =
       checkout.parse(body);
+    const sandbox = payment_method !== "cod";
+    if (sandbox && process.env.PAYMENT_SANDBOX !== "true")
+      throw new ForbiddenException("Test payments are disabled");
     return db.$transaction(
       async (tx) => {
         // Serialize retries for one buyer. Lock product rows in a stable order across buyers.
         await tx.$queryRaw`SELECT id FROM users WHERE id=${user.id}::uuid FOR UPDATE`;
         const previous = await tx.orders.findFirst({
           where: { user_id: user.id, request_key },
-          include: { order_items: true },
+          include: { order_items: true, payments: true },
         });
-        if (previous) return previous;
+        if (previous) {
+          const sameLines =
+            previous.order_items.length === items.length &&
+            items.every((line) =>
+              previous.order_items.some(
+                (stored) =>
+                  stored.product_id === line.product_id &&
+                  stored.quantity === line.quantity,
+              ),
+            );
+          const sameAddress = Object.entries(address).every(
+            ([key, value]) =>
+              (previous.shipping_address as Record<string, string>)[key] ===
+              value,
+          );
+          if (
+            !sameLines ||
+            !sameAddress ||
+            previous.payments[0]?.payment_method !== payment_method
+          )
+            throw new ConflictException(
+              "This checkout key was already used for another order",
+            );
+          return previous;
+        }
         await inventory(tx);
         let subtotal = new Prisma.Decimal(0);
         const lines: Prisma.order_itemsCreateManyOrdersInput[] = [];
@@ -113,6 +143,10 @@ export class Orders {
           );
         if (total_amount.gte(100000000))
           throw new ConflictException("Order exceeds the checkout limit");
+        if (payment_method === "test_decline")
+          throw new ConflictException(
+            "Test payment declined. Choose another method.",
+          );
         const order = await tx.orders.create({
           data: {
             request_key,
@@ -126,10 +160,20 @@ export class Orders {
             total_amount,
             order_items: { createMany: { data: lines } },
             payments: {
-              create: { amount: total_amount, payment_method: "cod" },
+              create: {
+                amount: total_amount,
+                payment_method,
+                ...(sandbox
+                  ? {
+                      gateway: "sandbox",
+                      gateway_transaction_id: randomUUID(),
+                      status: "completed",
+                    }
+                  : {}),
+              },
             },
           },
-          include: { order_items: true },
+          include: { order_items: true, payments: true },
         });
         await event(
           tx,
@@ -161,6 +205,9 @@ export class Orders {
         created_at: true,
         shipping_address: true,
         total_amount: !vendor_id,
+        payments: vendor_id
+          ? false
+          : { select: { payment_method: true, status: true } },
         order_items: { where: { vendor_id } },
       },
       orderBy: { created_at: "desc" },
@@ -188,6 +235,11 @@ export class Orders {
         where: { id },
         include: { order_items: true, users: true },
       });
+      if (
+        user.role === "vendor" &&
+        !order.order_items.some((item) => item.vendor_id === vendor(user))
+      )
+        throw new ConflictException("Record unavailable or already updated");
       if (
         user.role === "buyer" &&
         (order.user_id !== user.id || status !== "cancelled")
@@ -217,6 +269,10 @@ export class Orders {
         await tx.payments.updateMany({
           where: { order_id: id, status: "pending" },
           data: { status: "failed" },
+        });
+        await tx.payments.updateMany({
+          where: { order_id: id, gateway: "sandbox", status: "completed" },
+          data: { status: "refunded" },
         });
       }
       if (status === "shipped") {
@@ -271,7 +327,19 @@ export class Orders {
       await db.$queryRaw`SELECT i.product_name, sum(i.quantity)::int AS units, sum(i.line_total) AS revenue
       FROM order_items i JOIN orders o ON o.id=i.order_id WHERE o.status='delivered' ${filter}
       GROUP BY i.product_id,i.product_name ORDER BY units DESC LIMIT 10`;
-    return { daily, top };
+    const recent =
+      user.role === "admin"
+        ? await db.outbox.findMany({
+            select: { event: true, created_at: true },
+            orderBy: { created_at: "desc" },
+            take: 6,
+          })
+        : [];
+    const notifications = recent.map((row) => {
+      const { type, order } = row.event as Record<string, string>;
+      return { type, order, at: row.created_at };
+    });
+    return { daily, top, notifications };
   }
 }
 

@@ -187,6 +187,7 @@ model users {
   id             String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   email          String     @unique @db.VarChar(255)
   password_hash  String     @db.VarChar(255)
+  google_subject String?    @unique @db.VarChar(255)
   role           String     @db.VarChar(20)
   first_name     String     @db.VarChar(100)
   last_name      String     @db.VarChar(100)

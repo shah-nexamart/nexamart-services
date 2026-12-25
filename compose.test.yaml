@@ -1,0 +1,56 @@
+# Disposable integration fixtures. Normal NexaMart Check data stays on its named volumes.
+name: nexamart-check
+services:
+  db:
+    environment:
+      DEMO_DATA: "true"
+      PGDATA: /test-data/pg
+    volumes: !override
+      - type: tmpfs
+        target: /test-data
+      - ../postgres:/schema:ro
+      - ./init.sh:/docker-entrypoint-initdb.d/01-market.sh:ro
+  redis:
+    command: redis-server --dir /test-data --save "" --appendonly no
+    volumes: !override
+      - type: tmpfs
+        target: /test-data
+        tmpfs:
+          mode: 01777
+  mongo:
+    command: mongod --dbpath /test-data --bind_ip_all
+    volumes: !override
+      - type: tmpfs
+        target: /test-data
+        tmpfs:
+          mode: 01777
+  portal:
+    environment:
+      SESSION_SECURE_COOKIE: "false"
+    volumes: !override
+      - type: tmpfs
+        target: /app/storage/app/public/listings
+        tmpfs:
+          mode: 01777
+  users:
+    environment:
+      PAYMENT_SANDBOX: "true"
+      GOOGLE_CLIENT_ID: ""
+      COOKIE_SECURE: "false"
+  products:
+    environment:
+      MONGO_URL: mongodb://mongo:27017
+  orders:
+    environment:
+      PAYMENT_SANDBOX: "true"
+  ai:
+    environment:
+      MONGO_URL: mongodb://mongo:27017
+      OPENAI_API_KEY: ""
+      OPENAI_EMBEDDING_MODEL: ""
+      ATLAS_SEARCH_INDEX: ""
+  notifications:
+    environment:
+      MAIL_FROM: ""
+      TWILIO_ACCOUNT_SID: ""
+      DELIVERY_SANDBOX: "true"

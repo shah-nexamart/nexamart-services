@@ -5,10 +5,14 @@ x-common: &common
 x-core: &core
   image: nexamart-local-core
   restart: on-failure
+  healthcheck:
+    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:'+({users:4101,products:4102,orders:4103})[process.env.SERVICE]+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+    interval: 5s
+    retries: 30
   depends_on:
     db: { condition: service_healthy }
-    mongo: { condition: service_started }
-    redis: { condition: service_started }
+    mongo: { condition: service_healthy }
+    redis: { condition: service_healthy }
 x-env: &env
   <<: *common
   DATABASE_URL: postgresql://marketplace:${DB_PASSWORD}@db:5432/nexamart
@@ -18,11 +22,20 @@ services:
   storefront:
     build: ../storefront
     ports: ["127.0.0.1:3000:3000"]
-    depends_on: [gateway]
+    depends_on:
+      gateway: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/robots.txt').then(r=>process.exit(r.ok?0:1))"]
+      interval: 5s
+      retries: 25
     environment:
       WEB_ORIGIN: ${WEB_ORIGIN}
   portal:
     build: ../vendor-portal/web
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(file_get_contents('http://127.0.0.1:8081/up')===false?1:0);"]
+      interval: 5s
+      retries: 25
     environment:
       APP_KEY: ${APP_KEY:?}
       APP_ENV: production
@@ -30,6 +43,7 @@ services:
       APP_URL: ${WEB_ORIGIN}
       API_URL: http://gateway:4000/api
       SESSION_DRIVER: file
+      SESSION_SECURE_COOKIE: ${COOKIE_SECURE:-true}
       CACHE_STORE: file
       LOG_CHANNEL: stderr
     volumes: [uploads:/app/storage/app/public]
@@ -56,11 +70,19 @@ services:
       SERVICE: orders
   gateway:
     build: { context: .., dockerfile: services/Dockerfile, target: gateway }
-    depends_on: [users, products, orders]
+    depends_on:
+      users: { condition: service_healthy }
+      products: { condition: service_healthy }
+      orders: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1))"]
+      interval: 5s
+      retries: 25
     ports: ["127.0.0.1:4000:4000"]
     environment:
       <<: *common
       WEB_ORIGIN: ${WEB_ORIGIN},http://localhost:4000
+      TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
       USER_URL: http://users:4101
       PRODUCT_URL: http://products:4102
       ORDER_URL: http://orders:4103
@@ -68,9 +90,13 @@ services:
       PORTAL_URL: http://portal:8081
   ai:
     build: ../ai-engine
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3)"]
+      interval: 5s
+      retries: 30
     depends_on:
       db: { condition: service_healthy }
-      mongo: { condition: service_started }
+      mongo: { condition: service_healthy }
     environment:
       MONGO_URL: ${CATALOG_MONGO_URL:-mongodb://mongo:27017}
       ATLAS_SEARCH_INDEX: ${ATLAS_SEARCH_INDEX:-}
@@ -80,7 +106,12 @@ services:
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4.1-mini}
   notifications:
     build: ./notifications
-    depends_on: [redis]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "--max-time", "4", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      retries: 30
+    depends_on:
+      redis: { condition: service_healthy }
     environment:
       INTERNAL_KEY: ${INTERNAL_KEY:?}
       SPRING_DATA_REDIS_HOST: redis
@@ -109,9 +140,17 @@ services:
       retries: 50
   mongo:
     image: mongo:7
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.adminCommand({ping:1}).ok === 1 ? 0 : 1)"]
+      interval: 15s
+      retries: 10
     volumes: [mongo:/data/db]
   redis:
     image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 15
     command: redis-server --appendonly yes
     volumes: [redis:/data]
 volumes:

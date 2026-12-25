@@ -10,14 +10,16 @@ permissions:
 
 jobs:
   marketplace:
+    env:
+      COMPOSE_PROJECT_NAME: nexamart-check
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           path: services
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 22
       - name: Get the tested modules
@@ -27,7 +29,7 @@ jobs:
         run: node configure.mjs --demo
       - name: Build and start the marketplace
         working-directory: services
-        run: docker compose up --build -d --wait
+        run: docker compose -f compose.yaml -f compose.test.yaml up --build -d --wait --wait-timeout 180
       - name: Check gateway and security
         run: |
           npm ci --prefix security
@@ -36,6 +38,9 @@ jobs:
           npm ci --prefix gateway
           npm run build --prefix gateway
           npm test --prefix gateway
+          npm ci --prefix services
+          npm run build --prefix services
+          node --env-file=services/.env --test services/test/google.test.mjs
       - name: Exercise the APIs
         working-directory: services
         env:
@@ -44,19 +49,41 @@ jobs:
           curl --retry 15 --retry-delay 3 --retry-all-errors -fsS http://127.0.0.1:4000/api/categories
           docker compose exec -T ai python -m unittest
           node --env-file=.env --test test/marketplace.test.mjs
+          docker compose exec -T db psql -U postgres -d nexamart -v ON_ERROR_STOP=1 -f /schema/queries/catalog_crud.sql -f /schema/queries/benchmark.sql
+          for channel in mail sms; do
+            for attempt in {1..30}; do
+              count=$(docker compose exec -T redis redis-cli HLEN nexamart:sandbox:$channel)
+              if [ "$count" -gt 0 ]; then break; fi
+              sleep 1
+            done
+            test "$count" -gt 0
+          done
       - name: Exercise storefront, admin and vendor screens
         working-directory: storefront
         env:
           DEMO_DATA: "true"
+          TEST_SANDBOX: "true"
         run: |
           npm ci
           npx playwright install --with-deps chromium
           npx playwright test
+      - name: Run portal tests
+        working-directory: vendor-portal/web
+        run: |
+          composer install --no-interaction --prefer-dist
+          export APP_KEY="base64:$(openssl rand -base64 32)"
+          vendor/bin/phpunit
       - name: Typecheck vendor mobile app
         working-directory: vendor-portal/mobile
         run: |
           npm ci
           npx tsc --noEmit
+      - name: Capture startup diagnostics
+        if: failure()
+        working-directory: services
+        run: |
+          docker compose ps -a
+          docker compose logs --tail 100 db gateway users products orders
       - name: Stop test containers
         if: always()
         working-directory: services

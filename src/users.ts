@@ -136,7 +136,11 @@ export class Accounts {
     const user = await db.users.findUnique({
       where: { email: body.email.toLowerCase() },
     });
-    if (!user || !(await verifyPassword(body.password, user.password_hash)))
+    if (
+      !user ||
+      Buffer.byteLength(body.password) > 72 ||
+      !(await verifyPassword(body.password, user.password_hash))
+    )
       throw new UnauthorizedException("Email or password incorrect");
     return db.$transaction((tx) => issue(tx, user, res));
   }
@@ -159,20 +163,28 @@ export class Accounts {
       .verifyIdToken({ idToken: credential, audience })
       .catch(() => null);
     const data = ticket?.getPayload();
-    if (!data?.email_verified || !data.email) throw new UnauthorizedException();
+    if (!data?.email_verified || !data.email || !data.sub)
+      throw new UnauthorizedException();
     const email = data.email.toLowerCase();
-    const user = await db.users.upsert({
-      where: { email },
-      update: { email_verified: true },
-      create: {
-        email,
-        first_name: data.given_name || "NexaMart",
-        last_name: data.family_name || "Buyer",
-        email_verified: true,
-        role: "buyer",
-        password_hash: await hashPassword(randomUUID()),
-      },
-    });
+    // Never attach a federated login to a password account using email alone.
+    const existing = await db.users.findUnique({ where: { email } });
+    if (existing && existing.google_subject !== data.sub)
+      throw new ConflictException(
+        "Use the original sign-in method for this email",
+      );
+    const user =
+      existing ??
+      (await db.users.create({
+        data: {
+          email,
+          first_name: data.given_name || "NexaMart",
+          last_name: data.family_name || "Buyer",
+          email_verified: true,
+          role: "buyer",
+          google_subject: data.sub,
+          password_hash: await hashPassword(randomUUID()),
+        },
+      }));
     return db.$transaction((tx) => issue(tx, user, res));
   }
   @Roles()
@@ -285,8 +297,11 @@ export class Accounts {
   }
   @Roles()
   @Get("settings")
-  settings() {
-    return db.settings.findFirstOrThrow();
+  async settings() {
+    return {
+      ...(await db.settings.findFirstOrThrow()),
+      sandbox: process.env.PAYMENT_SANDBOX === "true",
+    };
   }
   @Roles("admin")
   @Patch("settings")

@@ -39,17 +39,28 @@ The demo runs offline from external identity, language model, and messaging prov
 
 ## Checks
 
+For the isolated **NexaMart Check** stack use Compose v2.24.4+ from this directory. Use a local, generated .env. The test override uses temporary storage for PostgreSQL, MongoDB, Redis and listing images. The test databases disappear when their containers stop. Keep the same two Compose files and project name for all sandbox commands. Switching a running Check project to these settings recreates its containers and interrupts sessions. Named volumes are retained. Do not use `down -v`.
+
+```sh
+docker compose -p nexamart-check -f compose.yaml -f compose.test.yaml up --build -d --wait --wait-timeout 180
+docker compose -p nexamart-check -f compose.yaml -f compose.test.yaml exec -T db psql -U postgres -d nexamart -c 'show data_directory'
+```
+
+Confirm the result is `/test-data/pg` before running any write tests. The isolated stack enables test approvals, declines and cancellation refunds. No cards are accepted. It disables external delivery and records rendered previews in Redis under `nexamart:sandbox:mail` and `nexamart:sandbox:sms`. The Google unit test substitutes a verified-identity fixture inside the test process. The browser Google button remains hidden with no client ID. AI tests include a stub completion response, offline ranking and actual database queries.
+
 Use an isolated demo environment. The integration suite uses the sample accounts, exercises checkout contention and rollback, then creates and removes a demo product. The browser tests also write demo data. Authentication limits apply during repeated runs.
 
 ```sh
-node --env-file=.env --test test/marketplace.test.mjs
-docker compose exec -T ai python -m unittest
+DEMO_DATA=true TEST_AI=true node --env-file=.env --test test/marketplace.test.mjs
+docker compose -p nexamart-check -f compose.yaml -f compose.test.yaml exec -T ai python -m unittest
+docker compose -p nexamart-check -f compose.yaml -f compose.test.yaml exec -T db psql -U postgres -d nexamart -v ON_ERROR_STOP=1 -f /schema/queries/catalog_crud.sql -f /schema/queries/benchmark.sql
+(cd ../storefront && DEMO_DATA=true TEST_SANDBOX=true npx playwright test)
 ```
 
 Set TEST_AI=true to include buyer-scoped support and review retrieval. The Java build runs JUnit tests. The storefront repository includes the browser suite. The GitHub workflow runs the stack from the pinned revisions.
 
 ## Deployment configuration
 
-For a new private installation remove the --demo argument on initial configuration. Seeds and migrations run only when the PostgreSQL volume is first created. Use a separate environment and fresh volumes for production. Keep secrets outside Git, set WEB_ORIGIN to the HTTPS origin, set COOKIE_SECURE=true, and forward the public origin to the storefront using a TLS reverse proxy. Retain the private database network. Configure a production PHP server and trusted proxy rate limits before a public rollout. Back up PostgreSQL, MongoDB and product uploads. Apply new migrations in order to existing databases after taking a backup.
+For a new private installation remove the --demo argument on initial configuration. Seeds and migrations run only when PostgreSQL initializes. Use a separate environment and fresh volumes for production. Keep secrets outside Git, set WEB_ORIGIN to the HTTPS origin, set COOKIE_SECURE=true, and forward the public origin to the storefront using a TLS reverse proxy. Retain the private database network. Laravel runs on Apache. Configure TRUSTED_PROXY_CIDRS only for the exact proxy addresses that sanitize forwarding headers. Default limits are per direct peer and in memory. Validate client IP handling and add a shared limit store before scaling the gateway horizontally. Back up PostgreSQL, MongoDB and product uploads. Apply pending migrations in order after a backup. Existing databases at 009 require 010_google_subject.sql before starting the updated identity service. Do not automatically link legacy accounts to a Google identity by email.
 
-Create the first administrator by registering a buyer account and using the database owner's psql console to promote the verified account. For an empty catalog, create categories before accepting listings. Deployment, provider credentials, message delivery and live traffic capacity are environment-specific.
+Create the first administrator by registering a buyer account and using the database owner's psql console to promote the verified account. In Admin, use Categories to create departments and subcategories before accepting listings. The storefront reads them from the API. Only empty categories can be archived. Real online payment processing, payout transfers, live provider delivery and capacity testing remain separate launch work.
