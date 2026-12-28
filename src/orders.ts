@@ -4,6 +4,7 @@ import {
   Controller,
   ForbiddenException,
   Get,
+  NotFoundException,
   Param,
   Patch,
   Post,
@@ -19,13 +20,20 @@ import {
   cart,
   Current,
   db,
+  defined,
   event,
   Roles,
+  scope,
   text,
   uuid,
   vendor,
   requireChange,
 } from "./shared";
+import {
+  OrdersQueryDto,
+  OrderStatusDto,
+  PlaceOrderDto,
+} from "./dto";
 
 const checkout = z
   .object({
@@ -55,14 +63,16 @@ async function inventory(tx: Prisma.TransactionClient) {
 export class Orders {
   @Roles("buyer")
   @Post("orders")
-  place(@Current() user: Actor, @Body() body: unknown) {
+  place(@Current() user: Actor, @Body() body: PlaceOrderDto) {
     const { request_key, items, address, expected_cents, payment_method } =
-      checkout.parse(body);
+      checkout.parse(defined(body));
     const sandbox = payment_method !== "cod";
     if (sandbox && process.env.PAYMENT_SANDBOX !== "true")
       throw new ForbiddenException("Test payments are disabled");
     return db.$transaction(
       async (tx) => {
+        await scope(tx, user);
+        await inventory(tx);
         // Serialize retries for one buyer. Lock product rows in a stable order across buyers.
         await tx.$queryRaw`SELECT id FROM users WHERE id=${user.id}::uuid FOR UPDATE`;
         const previous = await tx.orders.findFirst({
@@ -94,7 +104,6 @@ export class Orders {
             );
           return previous;
         }
-        await inventory(tx);
         let subtotal = new Prisma.Decimal(0);
         const lines: Prisma.order_itemsCreateManyOrdersInput[] = [];
         for (const { product_id, quantity } of items.sort((a, b) =>
@@ -189,30 +198,33 @@ export class Orders {
 
   @Roles("admin", "buyer", "vendor")
   @Get("orders")
-  async list(@Current() user: Actor, @Query("status") status?: string) {
+  async list(@Current() user: Actor, @Query() query: OrdersQueryDto) {
+    const status = query.status;
     const vendor_id = user.role === "vendor" ? vendor(user) : undefined;
-    const rows = await db.orders.findMany({
-      where: {
-        deleted_at: null,
-        status: status ? text(20).parse(status) : undefined,
-        user_id: user.role === "buyer" ? user.id : undefined,
-        order_items: vendor_id ? { some: { vendor_id } } : undefined,
-      },
-      select: {
-        id: true,
-        order_number: true,
-        status: true,
-        created_at: true,
-        shipping_address: true,
-        total_amount: !vendor_id,
-        payments: vendor_id
-          ? false
-          : { select: { payment_method: true, status: true } },
-        order_items: { where: { vendor_id } },
-      },
-      orderBy: { created_at: "desc" },
+    return db.$transaction(async (tx) => {
+      await scope(tx, user);
+      return tx.orders.findMany({
+        where: {
+          deleted_at: null,
+          status: status ? text(20).parse(status) : undefined,
+          user_id: user.role === "buyer" ? user.id : undefined,
+          order_items: vendor_id ? { some: { vendor_id } } : undefined,
+        },
+        select: {
+          id: true,
+          order_number: true,
+          status: true,
+          created_at: true,
+          shipping_address: true,
+          total_amount: !vendor_id,
+          payments: vendor_id
+            ? false
+            : { select: { payment_method: true, status: true } },
+          order_items: { where: { vendor_id } },
+        },
+        orderBy: { created_at: "desc" },
+      });
     });
-    return rows;
   }
 
   @Roles("admin", "vendor", "buyer")
@@ -220,21 +232,34 @@ export class Orders {
   transition(
     @Current() user: Actor,
     @Param("id") id: string,
-    @Body() body: unknown,
+    @Body() body: OrderStatusDto,
   ) {
     const { status } = z
       .object({
         status: z.enum(["cancelled", "confirmed", "shipped", "delivered"]),
       })
       .strict()
-      .parse(body);
+      .parse(defined(body));
     uuid.parse(id);
     return db.$transaction(async (tx) => {
+      await scope(tx, user);
       await tx.$queryRaw`SELECT id FROM orders WHERE id=${id}::uuid FOR UPDATE`;
-      const order = await tx.orders.findUniqueOrThrow({
+      const order = await tx.orders.findUnique({
         where: { id },
-        include: { order_items: true, users: true },
+        include: { order_items: true },
       });
+      if (!order) {
+        // RLS hides orders the caller is not part of; keep the role-specific
+        // authorization response without revealing whether the order exists.
+        if (user.role === "buyer") throw new ForbiddenException();
+        if (user.role === "vendor")
+          throw new ConflictException("Record unavailable or already updated");
+        throw new NotFoundException("Record unavailable");
+      }
+      const [contact] = await tx.$queryRaw<
+        { email: string; phone: string | null }[]
+      >`SELECT email, phone FROM identity.user_contact_for_order(${id}::uuid)`;
+      if (!contact) throw new ConflictException("Record unavailable");
       if (
         user.role === "vendor" &&
         !order.order_items.some((item) => item.vendor_id === vendor(user))
@@ -286,11 +311,9 @@ export class Orders {
             data: { shipped_at: new Date() },
           }),
         );
-        if (
-          await tx.order_items.count({
-            where: { order_id: id, shipped_at: null },
-          })
-        )
+        const [pending] = await tx.$queryRaw<{ count: number }[]>`
+          SELECT sales.unshipped_items_count(${id}::uuid)::int AS count`;
+        if (!pending || pending.count > 0)
           return { status: order.status, partial: true };
       }
       if (status === "delivered")
@@ -301,7 +324,7 @@ export class Orders {
       const address = order.shipping_address as Record<string, string>;
       await event(
         tx,
-        { email: order.users.email, phone: address.phone || order.users.phone },
+        { email: contact.email, phone: address.phone || contact.phone },
         "order." + status,
         order.order_number,
       );
@@ -319,27 +342,30 @@ export class Orders {
       user.role === "vendor"
         ? Prisma.sql`AND i.vendor_id=${vendor(user)}::uuid`
         : Prisma.empty;
-    const daily =
-      await db.$queryRaw`SELECT to_char(o.created_at,'YYYY-MM-DD') AS day,sum(i.line_total) AS revenue,
-      count(distinct o.id)::int AS orders FROM order_items i JOIN orders o ON o.id=i.order_id
-      WHERE o.status='delivered' ${filter} GROUP BY 1 ORDER BY 1 DESC LIMIT 30`;
-    const top =
-      await db.$queryRaw`SELECT i.product_name, sum(i.quantity)::int AS units, sum(i.line_total) AS revenue
-      FROM order_items i JOIN orders o ON o.id=i.order_id WHERE o.status='delivered' ${filter}
-      GROUP BY i.product_id,i.product_name ORDER BY units DESC LIMIT 10`;
-    const recent =
-      user.role === "admin"
-        ? await db.outbox.findMany({
-            select: { event: true, created_at: true },
-            orderBy: { created_at: "desc" },
-            take: 6,
-          })
-        : [];
-    const notifications = recent.map((row) => {
-      const { type, order } = row.event as Record<string, string>;
-      return { type, order, at: row.created_at };
+    return db.$transaction(async (tx) => {
+      await scope(tx, user);
+      const daily =
+        await tx.$queryRaw`SELECT to_char(o.created_at,'YYYY-MM-DD') AS day,sum(i.line_total) AS revenue,
+        count(distinct o.id)::int AS orders FROM order_items i JOIN orders o ON o.id=i.order_id
+        WHERE o.status='delivered' ${filter} GROUP BY 1 ORDER BY 1 DESC LIMIT 30`;
+      const top =
+        await tx.$queryRaw`SELECT i.product_name, sum(i.quantity)::int AS units, sum(i.line_total) AS revenue
+        FROM order_items i JOIN orders o ON o.id=i.order_id WHERE o.status='delivered' ${filter}
+        GROUP BY i.product_id,i.product_name ORDER BY units DESC LIMIT 10`;
+      const recent =
+        user.role === "admin"
+          ? await tx.outbox.findMany({
+              select: { event: true, created_at: true },
+              orderBy: { created_at: "desc" },
+              take: 6,
+            })
+          : [];
+      const notifications = recent.map((row) => {
+        const { type, order } = row.event as Record<string, string>;
+        return { type, order, at: row.created_at };
+      });
+      return { daily, top, notifications };
     });
-    return { daily, top, notifications };
   }
 }
 
@@ -354,6 +380,7 @@ export async function publishEvents() {
   while (true) {
     try {
       const sent = await db.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT set_config('app.outbox_worker','yes',true)`;
         const rows = await tx.$queryRaw<
           { id: string; event: object }[]
         >`SELECT id,event FROM outbox WHERE sent_at IS NULL ORDER BY created_at LIMIT 25 FOR UPDATE SKIP LOCKED`;

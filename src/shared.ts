@@ -64,9 +64,15 @@ export class Permissions implements CanActivate {
     } catch {
       throw new UnauthorizedException();
     }
-    const user = await db.users.findFirst({
-      where: { id: uuid.parse(token.sub), is_active: true, deleted_at: null },
-      include: { vendors: true },
+    const id = uuid.parse(token.sub);
+    const user = await db.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT set_config('app.current_user_id',${id},true)`;
+      if (token.role === "admin")
+        await tx.$queryRaw`SELECT set_config('app.is_admin','yes',true)`;
+      return tx.users.findFirst({
+        where: { id, is_active: true, deleted_at: null },
+        include: { vendors: true },
+      });
     });
     if (!user || user.role !== token.role) throw new UnauthorizedException();
     if (!roles.includes(token.role)) throw new ForbiddenException();
@@ -88,14 +94,31 @@ export function vendor(user: Actor) {
   return user.vendor;
 }
 export async function scope(tx: Prisma.TransactionClient, user: Actor) {
-  if (user.role === "admin")
-    await tx.$executeRaw`SET LOCAL app.is_admin = 'yes'`;
-  else
-    await tx.$queryRaw`SELECT set_config('app.current_vendor_id',${vendor(user)},true)`;
+  await tx.$queryRaw`SELECT set_config('app.current_user_id',${user.id},true)`;
+  if (user.role === "admin") {
+    await tx.$queryRaw`SELECT set_config('app.is_admin','yes',true)`;
+    await tx.$queryRaw`SELECT set_config('app.current_vendor_id','',true)`;
+  } else if (user.role === "vendor" && user.vendor) {
+    await tx.$queryRaw`SELECT set_config('app.current_vendor_id',${user.vendor},true)`;
+    await tx.$queryRaw`SELECT set_config('app.is_admin','no',true)`;
+  } else {
+    await tx.$queryRaw`SELECT set_config('app.current_vendor_id','',true)`;
+    await tx.$queryRaw`SELECT set_config('app.is_admin','no',true)`;
+  }
 }
 export function requireChange(result: { count: number }) {
   if (!result.count)
     throw new ConflictException("Record unavailable or already updated");
+}
+/**
+ * class-validator DTO instances expose unset optional fields as `undefined`.
+ * Drop them before strict Zod checks so omitted fields are not reported as
+ * unrecognized keys.
+ */
+export function defined<T extends object>(value: T): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(value).filter(([, item]) => item !== undefined),
+  );
 }
 export function event(
   tx: Prisma.TransactionClient,
@@ -103,7 +126,13 @@ export function event(
   type: string,
   order = "",
 ) {
-  return tx.outbox.create({
-    data: { event: { type, order, email: user.email, phone: user.phone } },
+  const payload = JSON.stringify({
+    type,
+    order,
+    email: user.email,
+    phone: user.phone,
   });
+  // Plain INSERT without RETURNING keeps the outbox invisible to buyers and
+  // vendors under RLS while still letting every service enqueue events.
+  return tx.$executeRaw`INSERT INTO sales.outbox (event) VALUES (${payload}::jsonb)`;
 }

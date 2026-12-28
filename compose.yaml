@@ -18,9 +18,32 @@ x-env: &env
   DATABASE_URL: postgresql://marketplace:${DB_PASSWORD}@db:5432/nexamart
   MONGO_URL: ${CATALOG_MONGO_URL:-mongodb://mongo:27017}
   REDIS_URL: redis://redis:6379
+x-portal-env: &portal-env
+  APP_KEY: ${APP_KEY:?}
+  APP_ENV: production
+  APP_DEBUG: "false"
+  APP_URL: ${WEB_ORIGIN}
+  GATEWAY_URL: http://gateway:4000/api
+  API_URL: http://gateway:4000/api
+  SESSION_DRIVER: file
+  SESSION_SECURE_COOKIE: ${COOKIE_SECURE:-true}
+  CACHE_STORE: file
+  LOG_CHANNEL: stderr
+  APP_LOCALE: en
+  NEXAMART_DB_HOST: db
+  NEXAMART_DB_PORT: 5432
+  NEXAMART_DB_DATABASE: nexamart
+  NEXAMART_DB_USERNAME: marketplace
+  NEXAMART_DB_PASSWORD: ${DB_PASSWORD:?}
+  QUEUE_CONNECTION: database
+  DB_CONNECTION: sqlite
+  DB_DATABASE: /app/database/data/database.sqlite
 services:
   storefront:
-    build: ../storefront
+    build:
+      context: ../storefront
+      args:
+        DEMO_DATA: ${DEMO_DATA:-false}
     ports: ["127.0.0.1:3000:3000"]
     depends_on:
       gateway: { condition: service_healthy }
@@ -32,41 +55,58 @@ services:
       WEB_ORIGIN: ${WEB_ORIGIN}
   portal:
     build: ../vendor-portal/web
+    image: nexamart-local-portal
+    depends_on:
+      db: { condition: service_healthy }
+      gateway: { condition: service_healthy }
     healthcheck:
       test: ["CMD", "php", "-r", "exit(file_get_contents('http://127.0.0.1:8081/up')===false?1:0);"]
       interval: 5s
       retries: 25
-    environment:
-      APP_KEY: ${APP_KEY:?}
-      APP_ENV: production
-      APP_DEBUG: "false"
-      APP_URL: ${WEB_ORIGIN}
-      API_URL: http://gateway:4000/api
-      SESSION_DRIVER: file
-      SESSION_SECURE_COOKIE: ${COOKIE_SECURE:-true}
-      CACHE_STORE: file
-      LOG_CHANNEL: stderr
-    volumes: [uploads:/app/storage/app/public]
+    environment: *portal-env
+    volumes:
+      - portal-db:/app/database/data
+      - uploads:/app/storage/app/public
+  portal-worker:
+    image: nexamart-local-portal
+    pull_policy: never
+    entrypoint: ["php", "artisan", "queue:work", "--tries=3", "--timeout=60", "--sleep=3"]
+    restart: on-failure
+    depends_on:
+      portal: { condition: service_healthy }
+    environment: *portal-env
+    volumes:
+      - portal-db:/app/database/data
+      - uploads:/app/storage/app/public
   users:
     <<: *core
     pull_policy: never
     build: { context: .., dockerfile: services/Dockerfile, target: core }
+    command: ["node", "dist/apps/users.app.js"]
     environment:
       <<: *env
+      DATABASE_URL: postgresql://nexamart_users:${DB_PASSWORD}@db:5432/nexamart
       SERVICE: users
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      GOOGLE_CALLBACK_URL: ${GOOGLE_CALLBACK_URL:-}
   products:
     <<: *core
     pull_policy: never
+    command: ["node", "dist/apps/products.app.js"]
     environment:
       <<: *env
+      DATABASE_URL: postgresql://nexamart_products:${DB_PASSWORD}@db:5432/nexamart
       SERVICE: products
   orders:
     <<: *core
     pull_policy: never
+    command: ["node", "dist/apps/orders.app.js"]
     environment:
       <<: *env
+      DATABASE_URL: postgresql://nexamart_orders:${DB_PASSWORD}@db:5432/nexamart
       SERVICE: orders
   gateway:
     build: { context: .., dockerfile: services/Dockerfile, target: gateway }
@@ -78,10 +118,10 @@ services:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r=>process.exit(r.ok?0:1))"]
       interval: 5s
       retries: 25
-    ports: ["127.0.0.1:4000:4000"]
+    ports: ["127.0.0.1:${GATEWAY_PORT:-4000}:4000"]
     environment:
       <<: *common
-      WEB_ORIGIN: ${WEB_ORIGIN},http://localhost:4000
+      WEB_ORIGIN: ${WEB_ORIGIN},http://localhost:${GATEWAY_PORT:-4000}
       TRUSTED_PROXY_CIDRS: ${TRUSTED_PROXY_CIDRS:-}
       USER_URL: http://users:4101
       PRODUCT_URL: http://products:4102
@@ -155,6 +195,7 @@ services:
     volumes: [redis:/data]
 volumes:
   uploads:
+  portal-db:
   db:
   mongo:
   redis:

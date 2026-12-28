@@ -3,6 +3,39 @@ import test from "node:test";
 import { randomBytes, randomUUID } from "node:crypto";
 import { OAuth2Client } from "google-auth-library";
 
+test("Passport callback requires the browser state issued at sign-in", async () => {
+  const { GoogleOAuthGuard, GoogleCallbackGuard } =
+    await import("../dist/google.strategy.js");
+  process.env.GOOGLE_CLIENT_ID = "fixture.local";
+  process.env.GOOGLE_CLIENT_SECRET = randomBytes(32).toString("hex");
+  let state,
+    cleared = false;
+  const ctx = {
+    switchToHttp: () => ({
+      getResponse: () => ({
+        cookie(name, value, opts) {
+          assert.equal(name, "nx_google_state");
+          assert.ok(opts.httpOnly);
+          state = value;
+        },
+        clearCookie() {
+          cleared = true;
+        },
+      }),
+      getRequest: () => ({
+        headers: { cookie: "nx_google_state=" + state },
+        query: { state: "stale" },
+      }),
+    }),
+  };
+  const options = new GoogleOAuthGuard().getAuthenticateOptions(ctx);
+  assert.ok(state && options.state === state);
+  assert.throws(() => new GoogleCallbackGuard().canActivate(ctx), {
+    status: 401,
+  });
+  assert.ok(cleared);
+});
+
 test("verified Google subject owns its account and cannot claim a password account", async (t) => {
   process.env.JWT_ACCESS_SECRET = randomBytes(32).toString("hex");
   process.env.JWT_REFRESH_SECRET = randomBytes(32).toString("hex");
@@ -28,6 +61,7 @@ test("verified Google subject owns its account and cannot claim a password accou
   Object.defineProperty(db, "users", { value: users, configurable: true });
   db.$transaction = async (fn) =>
     fn({
+      $queryRaw: async () => [],
       users,
       sessions: {
         create: async () => {

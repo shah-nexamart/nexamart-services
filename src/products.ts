@@ -5,6 +5,7 @@ import {
   Delete,
   Get,
   Param,
+  ParseArrayPipe,
   Patch,
   Post,
   Put,
@@ -19,6 +20,7 @@ import {
   cart,
   Current,
   db,
+  defined,
   docs,
   money,
   Roles,
@@ -28,6 +30,15 @@ import {
   vendor,
   requireChange,
 } from "./shared";
+import {
+  BrowseProductsQueryDto,
+  CartLineDto,
+  CreateCategoryDto,
+  ProductListingDto,
+  RenameCategoryDto,
+  ReviewDto,
+  UpdateCatalogDto,
+} from "./dto";
 
 const visible = {
   status: "active",
@@ -63,6 +74,61 @@ const collection = docs.collection("catalog");
 const activity = docs.collection("activity");
 const carts = docs.collection("carts");
 
+// MongoDB documents deliberately vary by product type: the generic `attributes`
+// bag is projected into a typed `specs` object alongside `product_type`.
+const typeFields: Record<string, string[]> = {
+  phones: [
+    "brand",
+    "model",
+    "storage_gb",
+    "ram_gb",
+    "battery_mah",
+    "camera_mp",
+    "color",
+  ],
+  laptops: [
+    "brand",
+    "model",
+    "cpu",
+    "ram_gb",
+    "storage_gb",
+    "screen_inches",
+    "color",
+  ],
+  "mens-clothing": ["brand", "size", "color", "material", "fit"],
+  "womens-clothing": ["brand", "size", "color", "material", "fit"],
+  furniture: ["brand", "material", "color", "dimensions", "weight_kg"],
+  kitchen: ["brand", "material", "color", "capacity_ml", "dimensions"],
+  decor: ["brand", "material", "color", "dimensions", "weight_kg"],
+  "home-living": ["brand", "material", "color", "dimensions", "weight_kg"],
+};
+function coerce(value: unknown) {
+  if (typeof value !== "string") return value;
+  const trimmed = value.trim();
+  if (trimmed && /^-?\d+(?:\.\d+)?$/.test(trimmed)) return Number(trimmed);
+  if (trimmed === "true") return true;
+  if (trimmed === "false") return false;
+  return value;
+}
+export function catalogSpecs(
+  attributes: unknown,
+  productType: string | null | undefined,
+) {
+  const raw =
+    attributes && typeof attributes === "object" && !Array.isArray(attributes)
+      ? (attributes as Record<string, unknown>)
+      : {};
+  const typed = Object.fromEntries(
+    Object.entries(raw).map(([key, value]) => [key, coerce(value)]),
+  );
+  const allowed = productType ? typeFields[productType] : undefined;
+  return allowed
+    ? Object.fromEntries(
+        allowed.filter((key) => key in typed).map((key) => [key, typed[key]]),
+      )
+    : typed;
+}
+
 // A shared lock keeps an administrator from archiving the category while
 // a seller attaches a product or another administrator adds a child.
 async function activeCategory(
@@ -82,23 +148,28 @@ async function syncCatalog() {
   const rows = await db.products.findMany({ where: visible, include });
   if (rows.length)
     await collection.bulkWrite(
-      rows.map((p) => ({
-        updateOne: {
-          filter: { product_id: p.id },
-          update: {
-            $set: {
-              product_id: p.id,
-              name: p.name,
-              description: p.description,
-              category: p.categories?.name,
-              attributes: p.attributes,
-              slug: p.slug,
-              vendor_id: p.vendor_id,
+      rows.map((p) => {
+        const productType = p.categories?.slug ?? "general";
+        return {
+          updateOne: {
+            filter: { product_id: p.id },
+            update: {
+              $set: {
+                product_id: p.id,
+                name: p.name,
+                description: p.description,
+                category: p.categories?.name,
+                product_type: productType,
+                specs: catalogSpecs(p.attributes, productType),
+                attributes: p.attributes,
+                slug: p.slug,
+                vendor_id: p.vendor_id,
+              },
             },
+            upsert: true,
           },
-          upsert: true,
-        },
-      })),
+        };
+      }),
     );
   await collection.deleteMany({ product_id: { $nin: rows.map((p) => p.id) } });
 }
@@ -116,8 +187,15 @@ async function refresh() {
 }
 export async function prepareCatalog() {
   await activity.createIndex({ at: 1 }, { expireAfterSeconds: 2592000 });
+  await activity.createIndex({ vendor_id: 1, at: -1 });
   await carts.createIndex({ user_id: 1 }, { unique: true });
   await collection.createIndex({ product_id: 1 }, { unique: true });
+  await collection.createIndex({ vendor_id: 1 });
+  await collection.createIndex({ product_type: 1 });
+  await collection.createIndex(
+    { name: "text", description: "text", category: "text" },
+    { name: "catalog_text" },
+  );
   await refresh();
   setInterval(refresh, 60000).unref();
 }
@@ -133,7 +211,10 @@ export class Catalog {
   }
   @Roles("admin")
   @Post("categories")
-  createCategory(@Body() body: unknown) {
+  createCategory(
+    @Current() user: Actor,
+    @Body() body: CreateCategoryDto,
+  ) {
     const data = z
       .object({
         name: text(100),
@@ -141,22 +222,30 @@ export class Catalog {
         parent_id: uuid.optional(),
       })
       .strict()
-      .parse(body);
+      .parse(defined(body));
     return db.$transaction(async (tx) => {
+      await scope(tx, user);
       if (data.parent_id) await activeCategory(tx, data.parent_id, true);
       return tx.categories.create({ data });
     });
   }
   @Roles("admin")
   @Patch("categories/:id")
-  rename(@Param("id") id: string, @Body() body: unknown) {
+  rename(
+    @Current() user: Actor,
+    @Param("id") id: string,
+    @Body() body: RenameCategoryDto,
+  ) {
     const data = z
       .object({ name: text(100) })
       .strict()
-      .parse(body);
-    return db.categories.update({
-      where: { id: uuid.parse(id), deleted_at: null },
-      data,
+      .parse(defined(body));
+    return db.$transaction(async (tx) => {
+      await scope(tx, user);
+      return tx.categories.update({
+        where: { id: uuid.parse(id), deleted_at: null },
+        data,
+      });
     });
   }
   @Roles("admin")
@@ -183,7 +272,7 @@ export class Catalog {
   }
   @Roles()
   @Get("products")
-  async browse(@Query() params: unknown) {
+  async browse(@Query() params: BrowseProductsQueryDto) {
     const { page, category, q, sort, ids } = z
       .object({
         page: z.coerce.number().int().min(1).max(100000).default(1),
@@ -232,6 +321,16 @@ export class Catalog {
     return { items, total, page };
   }
   @Roles()
+  @Get("products/sitemap")
+  async sitemap() {
+    const items = await db.products.findMany({
+      where: visible,
+      select: { slug: true, updated_at: true },
+      orderBy: { slug: "asc" },
+    });
+    return { items, total: items.length };
+  }
+  @Roles()
   @Get("products/:slug")
   async detail(@Param("slug") slug: string) {
     const row = await db.products.findFirstOrThrow({
@@ -273,8 +372,11 @@ export class Catalog {
   }
   @Roles("vendor")
   @Post("catalog")
-  async create(@Current() user: Actor, @Body() body: unknown) {
-    const { image_url, ...data } = listing.parse(body);
+  async create(
+    @Current() user: Actor,
+    @Body() body: ProductListingDto,
+  ) {
+    const { image_url, ...data } = listing.parse(defined(body));
     const result = await db.$transaction(async (tx) => {
       await scope(tx, user);
       await activeCategory(tx, data.category_id);
@@ -294,7 +396,7 @@ export class Catalog {
   async edit(
     @Current() user: Actor,
     @Param("id") id: string,
-    @Body() body: unknown,
+    @Body() body: UpdateCatalogDto,
   ) {
     uuid.parse(id);
     await db.$transaction(async (tx) => {
@@ -303,7 +405,7 @@ export class Catalog {
         const data = z
           .object({ status: z.enum(["active", "inactive"]) })
           .strict()
-          .parse(body);
+          .parse(defined(body));
         requireChange(
           await tx.products.updateMany({
             where: { id, deleted_at: null },
@@ -311,7 +413,7 @@ export class Catalog {
           }),
         );
       } else {
-        const { image_url, ...data } = listing.partial().parse(body);
+        const { image_url, ...data } = listing.partial().parse(defined(body));
         if (data.category_id) await activeCategory(tx, data.category_id);
         requireChange(
           await tx.products.updateMany({
@@ -351,7 +453,7 @@ export class Catalog {
   }
   @Roles("buyer")
   @Post("reviews")
-  async review(@Current() user: Actor, @Body() body: unknown) {
+  async review(@Current() user: Actor, @Body() body: ReviewDto) {
     const data = z
       .object({
         product_id: uuid,
@@ -359,22 +461,25 @@ export class Catalog {
         comment: text(2000),
       })
       .strict()
-      .parse(body);
-    if (
-      !(await db.order_items.count({
+      .parse(defined(body));
+    return db.$transaction(async (tx) => {
+      await scope(tx, user);
+      if (
+        !(await tx.order_items.count({
+          where: {
+            product_id: data.product_id,
+            orders: { user_id: user.id, status: "delivered" },
+          },
+        }))
+      )
+        throw new ForbiddenException("Delivered purchase required");
+      return tx.reviews.upsert({
         where: {
-          product_id: data.product_id,
-          orders: { user_id: user.id, status: "delivered" },
+          product_id_user_id: { product_id: data.product_id, user_id: user.id },
         },
-      }))
-    )
-      throw new ForbiddenException("Delivered purchase required");
-    return db.reviews.upsert({
-      where: {
-        product_id_user_id: { product_id: data.product_id, user_id: user.id },
-      },
-      create: { ...data, user_id: user.id, verified_purchase: true },
-      update: { ...data, deleted_at: null, verified_purchase: true },
+        create: { ...data, user_id: user.id, verified_purchase: true },
+        update: { ...data, deleted_at: null, verified_purchase: true },
+      });
     });
   }
   @Roles("buyer")
@@ -384,8 +489,23 @@ export class Catalog {
   }
   @Roles("buyer")
   @Put("cart")
-  async save(@Current() user: Actor, @Body() body: unknown) {
-    const items = cart.parse(body);
+  async save(
+    @Current() user: Actor,
+    @Body(
+      new ParseArrayPipe({
+        items: CartLineDto,
+        whitelist: true,
+        forbidNonWhitelisted: true,
+      }),
+    )
+    body: CartLineDto[],
+  ) {
+    const items = cart.parse(
+      body.map((item) => ({
+        product_id: item.product_id,
+        quantity: item.quantity,
+      })),
+    );
     await carts.updateOne(
       { user_id: user.id },
       { $set: { items } },
@@ -402,6 +522,109 @@ export class Catalog {
         { $group: { _id: "$product_id", views: { $sum: 1 } } },
         { $sort: { views: -1 } },
         { $limit: 10 },
+      ])
+      .toArray();
+  }
+  @Roles("vendor")
+  @Get("catalog/performance")
+  performance(@Current() user: Actor) {
+    const vendorId = vendor(user);
+    return activity
+      .aggregate([
+        { $match: { vendor_id: vendorId } },
+        {
+          $group: {
+            _id: "$product_id",
+            views: {
+              $sum: { $cond: [{ $eq: ["$action", "view"] }, 1, 0] },
+            },
+            events: { $sum: 1 },
+            last_seen: { $max: "$at" },
+          },
+        },
+        {
+          $lookup: {
+            from: "catalog",
+            localField: "_id",
+            foreignField: "product_id",
+            as: "product",
+          },
+        },
+        { $unwind: { path: "$product", preserveNullAndEmptyArrays: true } },
+        {
+          $lookup: {
+            from: "carts",
+            let: { pid: "$_id" },
+            pipeline: [
+              {
+                $match: {
+                  $expr: {
+                    $in: ["$$pid", { $ifNull: ["$items.product_id", []] }],
+                  },
+                },
+              },
+              {
+                $project: {
+                  items: {
+                    $filter: {
+                      input: "$items",
+                      as: "item",
+                      cond: { $eq: ["$$item.product_id", "$$pid"] },
+                    },
+                  },
+                },
+              },
+            ],
+            as: "cart_matches",
+          },
+        },
+        {
+          $addFields: {
+            cart_adds: { $size: "$cart_matches" },
+            // Each matching cart carries only the items for this product, so
+            // sum quantities across every cart's nested items array.
+            cart_units: {
+              $sum: {
+                $map: {
+                  input: "$cart_matches",
+                  as: "cart",
+                  in: {
+                    $sum: {
+                      $map: {
+                        input: "$$cart.items",
+                        as: "item",
+                        in: "$$item.quantity",
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+        },
+        {
+          $project: {
+            product_id: "$_id",
+            name: "$product.name",
+            category: "$product.category",
+            product_type: "$product.product_type",
+            specs: "$product.specs",
+            views: 1,
+            events: 1,
+            cart_adds: 1,
+            cart_units: 1,
+            conversion_rate: {
+              $cond: [
+                { $gt: ["$views", 0] },
+                { $round: [{ $divide: ["$cart_adds", "$views"] }, 4] },
+                0,
+              ],
+            },
+            last_seen: 1,
+          },
+        },
+        { $sort: { views: -1, cart_units: -1 } },
+        { $limit: 50 },
       ])
       .toArray();
   }

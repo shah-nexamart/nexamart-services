@@ -1,6 +1,10 @@
 # Disposable integration fixtures. Normal NexaMart Check data stays on its named volumes.
 name: nexamart-check
 services:
+  storefront:
+    build:
+      args:
+        DEMO_DATA: "true"
   db:
     environment:
       DEMO_DATA: "true"
@@ -28,14 +32,20 @@ services:
     environment:
       SESSION_SECURE_COOKIE: "false"
     volumes: !override
+      - portal-fixture:/app/database/data
       - type: tmpfs
         target: /app/storage/app/public/listings
         tmpfs:
           mode: 01777
+  portal-worker:
+    volumes: !override
+      - portal-fixture:/app/database/data
   users:
     environment:
       PAYMENT_SANDBOX: "true"
       GOOGLE_CLIENT_ID: ""
+      GOOGLE_CLIENT_SECRET: ""
+      GOOGLE_CALLBACK_URL: ""
       COOKIE_SECURE: "false"
   products:
     environment:
@@ -54,3 +64,10 @@ services:
       MAIL_FROM: ""
       TWILIO_ACCOUNT_SID: ""
       DELIVERY_SANDBOX: "true"
+volumes:
+  portal-fixture:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=33,gid=33,mode=0770,size=64m"

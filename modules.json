@@ -1,8 +1,8 @@
 {
-  "ai": "a2315bcd79019b9a978bd60d425ff8b4c4059f79",
-  "gateway": "cd630bb5ec1f592f7a48035dda84aa4ea63414da",
-  "postgres": "45e1aa64cd9933e6436674d135b1c6e3a835da37",
+  "ai": "887447bdb61b286df9712099889918956a4c728e",
+  "gateway": "ffb2c3bb0f3f7e6346bd507bb3fa192a3397d7ef",
+  "postgres": "6bc72c12f7769c3b1436044e1d78eb219cd205ca",
   "security": "727b56cf99f83e91733c1507bba5885123255df3",
-  "storefront": "30c216cdc3e066596176b7ba67a87c4f8eea1420",
-  "vendor-portal": "f7535dcd0aace1d62b8bb0343fcd948733404ffa"
+  "storefront": "9a4184d4958d872b2c777b78f94b6b6125859622",
+  "vendor-portal": "8ec2bf1fc2c3b3954c290554b2ec365b4e6d15a4"
 }

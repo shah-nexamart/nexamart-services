@@ -9,6 +9,7 @@
   "dependencies": {
     "@nestjs/common": "^11.1.0",
     "@nestjs/core": "^11.1.0",
+    "@nestjs/passport": "^11.0.5",
     "@nestjs/platform-express": "^11.1.0",
     "@prisma/client": "6.19.0",
     "class-transformer": "^0.5.1",
@@ -16,6 +17,8 @@
     "google-auth-library": "^10.0.0",
     "mongodb": "^6.20.0",
     "nexamart-security": "file:../security",
+    "passport": "^0.7.0",
+    "passport-google-oauth20": "^2.0.0",
     "redis": "^5.10.0",
     "reflect-metadata": "^0.2.2",
     "rxjs": "^7.8.2",
@@ -24,6 +27,8 @@
   "devDependencies": {
     "@types/express": "^5.0.0",
     "@types/node": "^22.0.0",
+    "@types/passport": "^1.0.17",
+    "@types/passport-google-oauth20": "^2.0.17",
     "prettier": "^3.10.3",
     "prisma": "6.19.0",
     "typescript": "~5.9.3"
